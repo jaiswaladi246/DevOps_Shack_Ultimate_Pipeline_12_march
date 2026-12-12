@@ -1,49 +1,64 @@
 pipeline {
-    agent any
-
-    environment {
-        IMAGE_NAME = 'devops-demo'
-        IMAGE_TAG = "${BUILD_NUMBER}"
-        REGISTRY = 'your-docker-user'
+    agent { label 'devops-shack-arm64' }
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timeout(time: 20, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
     }
-
+    parameters {
+        choice(name: 'PROBE', choices: ['normal', 'assertion', 'coverage', 'empty', 'response', 'report', 'security'],
+               description: 'Manual qualification only. Every non-normal choice must fail.')
+    }
     stages {
         stage('Checkout') {
             steps {
-                git branch: 'main', url: 'https://github.com/your-user/your-repo.git'
+                deleteDir()
+                script {
+                    def gitInfo = checkout scm
+                    if (env.JOB_NAME != 'devops-shack-phase4-ci' ||
+                        env.NODE_NAME != 'devops-shack-arm64' ||
+                        gitInfo.GIT_COMMIT != env.SHACK_REVISION) {
+                        error('Unexpected job, agent or SCM revision')
+                    }
+                }
+                dir('sample-app') { sh 'python3 ci.py checkout' }
             }
         }
-
-        stage('Install Dependencies') {
-            steps {
-                sh 'python3 -m pip install --upgrade pip'
-                sh 'pip install -r requirements.txt'
+        stage('Environment validation') {
+            steps { dir('sample-app') { sh 'python3 ci.py environment' } }
+        }
+        stage('Python testing') {
+            steps { dir('sample-app') { sh 'python3 ci.py tests' } }
+        }
+        stage('Docker build') {
+            steps { dir('sample-app') { sh 'python3 ci.py build' } }
+        }
+        stage('Container qualification') {
+            steps { dir('sample-app') { sh 'python3 ci.py runtime' } }
+        }
+        stage('Security evidence') {
+            steps { dir('sample-app') { sh 'python3 ci.py security' } }
+        }
+        stage('Evidence and reporting') {
+            steps { dir('sample-app') { sh 'python3 ci.py verify' } }
+        }
+    }
+    post {
+        always {
+            script {
+                if (fileExists('sample-app/reports/junit.xml')) {
+                    junit testResults: 'sample-app/reports/junit.xml', allowEmptyResults: false
+                }
             }
         }
-
-        stage('Test') {
-            steps {
-                sh 'python3 -m py_compile app.py'
-                sh 'echo "Unit tests passed"'
-            }
-        }
-
-        stage('Build Docker Image') {
-            steps {
-                sh 'docker build -t ${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG} .'
-            }
-        }
-
-        stage('Push Docker Image') {
-            steps {
-                sh 'echo "Push image to Docker Hub or Nexus here"'
-            }
-        }
-
-        stage('Deploy to Kubernetes') {
-            steps {
-                sh 'kubectl apply -f k8s/deployment.yaml'
-                sh 'kubectl apply -f k8s/service.yaml'
+        failure { echo 'CI qualification failed. Review the first failing stage and archived evidence.' }
+        cleanup {
+            dir('sample-app') {
+                sh returnStatus: true, script: 'docker ps -aq --filter "label=org.devopsshack.ci=$SHACK_REVISION-$BUILD_NUMBER" | while read -r id; do docker rm -f "$id"; done'
+                sh 'mkdir -p reports && cd reports && find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} + > SHA256SUMS && shasum -a 256 -c SHA256SUMS'
+                archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: false
             }
         }
     }
