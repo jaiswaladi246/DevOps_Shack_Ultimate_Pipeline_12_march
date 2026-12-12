@@ -8,7 +8,8 @@ pipeline {
         buildDiscarder(logRotator(numToKeepStr: '20'))
     }
     parameters {
-        choice(name: 'PROBE', choices: ['normal', 'assertion', 'coverage', 'empty', 'response', 'report', 'security'],
+        choice(name: 'PROBE', choices: ['normal', 'assertion', 'coverage', 'empty', 'response', 'report', 'security',
+                                         'gate', 'missingCoverage', 'badConfig', 'unavailable', 'timeout', 'badToken'],
                description: 'Manual qualification only. Every non-normal choice must fail.')
     }
     stages {
@@ -29,8 +30,17 @@ pipeline {
         stage('Environment validation') {
             steps { dir('sample-app') { sh 'python3 ci.py environment' } }
         }
+        stage('Python dependencies') {
+            steps { dir('sample-app') { sh 'python3 ci.py dependencies' } }
+        }
         stage('Python testing') {
             steps { dir('sample-app') { sh 'python3 ci.py tests' } }
+        }
+        stage('SonarQube analysis') {
+            steps { dir('sample-app') { sh 'python3 ci.py analysis' } }
+        }
+        stage('Quality Gate') {
+            steps { dir('sample-app') { sh 'python3 ci.py quality' } }
         }
         stage('Docker build') {
             steps { dir('sample-app') { sh 'python3 ci.py build' } }
@@ -40,6 +50,9 @@ pipeline {
         }
         stage('Security evidence') {
             steps { dir('sample-app') { sh 'python3 ci.py security' } }
+        }
+        stage('SBOM generation') {
+            steps { dir('sample-app') { sh 'python3 ci.py sbom' } }
         }
         stage('Evidence and reporting') {
             steps { dir('sample-app') { sh 'python3 ci.py verify' } }

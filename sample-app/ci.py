@@ -53,7 +53,7 @@ def checkout():
     files = run('git', 'ls-files').splitlines()
     required = {'app.py', 'Dockerfile', 'requirements.txt', 'requirements.lock',
                 'requirements-test.txt', '.coveragerc', '.dockerignore',
-                'Jenkinsfile', 'ci.py', 'tests/test_app.py'}
+                'Jenkinsfile', 'ci.py', 'sonar_ci.py', 'sonar-project.properties', 'tests/test_app.py'}
     require(required.issubset(files), 'Missing application inputs')
     hashes = {f: hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in files}
     save('source.json', dict(branch=branch, revision=REV, tree=tree, files=hashes,
@@ -76,7 +76,7 @@ def environment():
     save('environment.json', values)
 
 
-def tests():
+def dependencies():
     require(not run('docker', 'image', 'ls', '-q', TAG + '-tests'), 'Test image already exists')
     # Cache dependencies separately. The production build never sees this context.
     with tempfile.TemporaryDirectory() as tmp:
@@ -106,6 +106,9 @@ USER 10001:10001
         for path in ctx.rglob('*'):
             path.chmod(0o755 if path.is_dir() else 0o644)
         docker_build(tmp, 'tests', ['--tag', TAG + '-tests'])
+
+
+def tests():
     cid = run('docker', 'create', '--name', NAME + '-tests', '--label', OWNER,
               '--network', 'none', '--cap-drop=ALL', '--security-opt=no-new-privileges',
               '--memory=256m', '--cpus=1', TAG + '-tests', 'sh', '-ec', '''
@@ -257,12 +260,8 @@ def security():
         '-o', 'reports/trivy.json', TAG)
     report = load('trivy.json')
     require(report['Metadata']['ImageID'] == iid, 'Trivy image mismatch')
-    for fmt, name in [('table', 'trivy.txt'), ('spdx-json', 'spdx.json'), ('cyclonedx', 'cyclonedx.json')]:
-        run('trivy', 'convert', '--scanners', 'vuln', '--format', fmt, '--output', 'reports/' + name, 'reports/trivy.json')
-    for name in ['spdx.json', 'cyclonedx.json']:
-        doc = load(name)
-        require(iid in str(doc) and TAG in str(doc) and
-                len(doc.get('packages', doc.get('components', []))) > 0, 'SBOM image mismatch')
+    run('trivy', 'convert', '--scanners', 'vuln', '--format', 'table',
+        '--output', 'reports/trivy.txt', 'reports/trivy.json')
     results = report['Results']
     require({'alpine', 'python-pkg'} <= {r['Type'] for r in results if r.get('Packages')},
             'Missing vulnerability coverage')
@@ -274,8 +273,18 @@ def security():
         policy(load('synthetic.json'))
 
 
+def sbom():
+    iid = load('image.json')['id']
+    for fmt, name in [('spdx-json', 'spdx.json'), ('cyclonedx', 'cyclonedx.json')]:
+        run('trivy', 'convert', '--scanners', 'vuln', '--format', fmt, '--output', 'reports/' + name, 'reports/trivy.json')
+    for name in ['spdx.json', 'cyclonedx.json']:
+        doc = load(name)
+        require(iid in str(doc) and TAG in str(doc) and
+                len(doc.get('packages', doc.get('components', []))) > 0, 'SBOM image mismatch')
+
+
 def verify():
-    files = ['source.json', 'environment.json', 'junit.xml', 'coverage.xml', 'htmlcov/index.html',
+    files = ['sonar-task.json', 'sonar-gate.json', 'source.json', 'environment.json', 'junit.xml', 'coverage.xml', 'htmlcov/index.html',
              'coverage.json', 'image.json', 'runtime.json', 'trivy.json', 'trivy.txt', 'severity.json',
              'spdx.json', 'cyclonedx.json', 'trivy-version.txt']
     if PROBE == 'report':
@@ -290,7 +299,9 @@ if __name__ == '__main__':
     start = time.time()
     result = 'FAIL'
     try:
-        gates = (checkout, environment, tests, build, runtime, security, verify)
+        from sonar_ci import analysis, quality
+        gates = (checkout, environment, dependencies, tests, analysis, quality,
+                 build, runtime, security, sbom, verify)
         next(gate for gate in gates if gate.__name__ == stage)()
         result = 'PASS'
     finally:
