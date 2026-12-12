@@ -1,0 +1,78 @@
+pipeline {
+    agent { label 'devops-shack-arm64' }
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timeout(time: 20, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+    parameters {
+        choice(name: 'PROBE', choices: ['normal', 'assertion', 'coverage', 'empty', 'response', 'report', 'security',
+                                         'gate', 'missingCoverage', 'badConfig', 'unavailable', 'timeout', 'badToken'],
+               description: 'Manual qualification only. Every non-normal choice must fail.')
+    }
+    stages {
+        stage('Checkout') {
+            steps {
+                deleteDir()
+                script {
+                    def gitInfo = checkout scm
+                    if (env.JOB_NAME != 'devops-shack-phase4-ci' ||
+                        env.NODE_NAME != 'devops-shack-arm64' ||
+                        gitInfo.GIT_COMMIT != env.SHACK_REVISION) {
+                        error('Unexpected job, agent or SCM revision')
+                    }
+                }
+                dir('sample-app') { sh 'python3 ci.py checkout' }
+            }
+        }
+        stage('Environment validation') {
+            steps { dir('sample-app') { sh 'python3 ci.py environment' } }
+        }
+        stage('Python dependencies') {
+            steps { dir('sample-app') { sh 'python3 ci.py dependencies' } }
+        }
+        stage('Python testing') {
+            steps { dir('sample-app') { sh 'python3 ci.py tests' } }
+        }
+        stage('SonarQube analysis') {
+            steps { dir('sample-app') { sh 'python3 ci.py analysis' } }
+        }
+        stage('Quality Gate') {
+            steps { dir('sample-app') { sh 'python3 ci.py quality' } }
+        }
+        stage('Docker build') {
+            steps { dir('sample-app') { sh 'python3 ci.py build' } }
+        }
+        stage('Container qualification') {
+            steps { dir('sample-app') { sh 'python3 ci.py runtime' } }
+        }
+        stage('Security evidence') {
+            steps { dir('sample-app') { sh 'python3 ci.py security' } }
+        }
+        stage('SBOM generation') {
+            steps { dir('sample-app') { sh 'python3 ci.py sbom' } }
+        }
+        stage('Evidence and reporting') {
+            steps { dir('sample-app') { sh 'python3 ci.py verify' } }
+        }
+    }
+    post {
+        always {
+            script {
+                if (fileExists('sample-app/reports/junit.xml')) {
+                    junit testResults: 'sample-app/reports/junit.xml', allowEmptyResults: false
+                }
+            }
+        }
+        failure { echo 'CI qualification failed. Review the first failing stage and archived evidence.' }
+        cleanup {
+            dir('sample-app') {
+                sh returnStatus: true, script: 'docker ps -aq --filter "label=org.devopsshack.ci=$SHACK_REVISION-$BUILD_NUMBER" | while read -r id; do docker rm -f "$id"; done'
+                sh 'mkdir -p reports && cd reports && find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} + > SHA256SUMS && shasum -a 256 -c SHA256SUMS'
+                archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: false
+            }
+        }
+    }
+}
