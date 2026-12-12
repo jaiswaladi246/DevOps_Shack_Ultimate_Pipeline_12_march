@@ -1,0 +1,6 @@
+# Allow only production inputs.
+**
+!Dockerfile
+!.dockerignore
+!requirements.lock
+!app.py
